@@ -5,7 +5,7 @@ James watches a small set of public cybersecurity news feeds, scores stories aga
 ## Set up
 
 1. Create a Telegram bot by messaging [@BotFather](https://t.me/BotFather) and copy its token.
-2. Create an OpenAI API key for the article briefings.
+2. Create a Gemini API key in [Google AI Studio](https://aistudio.google.com/) for the article briefings. Check Google's current free-tier quotas and data-use terms before deploying.
 3. Install Python 3.10 or newer, then run:
 
    ```sh
@@ -15,10 +15,21 @@ James watches a small set of public cybersecurity news feeds, scores stories aga
    cp .env.example .env
    ```
 
-4. Put your Telegram token and OpenAI key in `.env`. Set `TIMEZONE` and `DAILY_BRIEFING_HOUR` if you want a different delivery time.
+4. Put your Telegram token and Gemini key in `.env`. The default model is `gemini-3.1-flash-lite`; set `GEMINI_MODEL` if you want to use another available model. Set `TIMEZONE` and `DAILY_BRIEFING_HOUR` if you want a different delivery time.
 5. Start James with `python bot.py`, then open your bot in Telegram and send `/start`.
 
-Keep `.env` private. `james_state.json` stores chat IDs, preferences, and deduplication data on the machine running the bot. Back it up if needed; do not publish it.
+Keep `.env` and `gemini.env` private. `data/james_state.json` stores chat IDs, preferences, and deduplication data on the machine running the bot. Back it up if needed; do not publish it.
+
+## Security checks
+
+Install the development checks and run them locally:
+
+```sh
+pip install -r requirements-dev.txt
+bash scripts/security-checks.sh
+```
+
+These checks look for common Telegram, Google, and OpenAI key formats in unignored repository files, run Bandit against the bot, and audit Python dependencies with `pip-audit`. The same checks run in GitHub Actions. They are useful safeguards, not a guarantee that the project has no security issues.
 
 ## Telegram commands
 

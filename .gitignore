@@ -1,6 +1,8 @@
 .env
+gemini.env
 .venv/
 __pycache__/
 *.py[cod]
 james_state.json
+/data/
 

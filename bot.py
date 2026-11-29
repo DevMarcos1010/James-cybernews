@@ -18,15 +18,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from openai import AsyncOpenAI
+from google import genai
 from dotenv import load_dotenv
 from telegram import Update
 from telegram.constants import ParseMode
 from telegram.ext import Application, CommandHandler, ContextTypes
+from state_paths import get_state_path
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("james")
-load_dotenv()
+PROJECT_DIR = Path(__file__).resolve().parent
+ENV_FILE = PROJECT_DIR / "gemini.env"
+if not ENV_FILE.is_file():
+    ENV_FILE = PROJECT_DIR / ".env"
+load_dotenv(ENV_FILE)
 
 FEEDS = [
     ("CISA", "https://www.cisa.gov/news.xml"),
@@ -56,7 +61,8 @@ class Story:
     score: int = 0
 
 
-STATE_PATH = Path(os.getenv("STATE_FILE", "james_state.json"))
+STATE_DIR = Path(__file__).resolve().parent / "data"
+STATE_PATH = get_state_path(STATE_DIR, os.getenv("STATE_FILE", "james_state.json"))
 state: dict = {"chats": {}, "sent": []}
 
 
@@ -132,16 +138,25 @@ async def fetch_stories() -> list[Story]:
     return [story for group in results for story in group]
 
 
-async def write_briefing(client: AsyncOpenAI, story: Story, language: str) -> str:
-    response = await client.chat.completions.create(
-        model=os.getenv("OPENAI_MODEL", "gpt-4.1-mini"),
-        temperature=0.2,
-        messages=[
-            {"role": "system", "content": "You are James, a careful cybersecurity news journalist writing for a beginner. Use only the supplied article metadata; never invent details. If a fact is unavailable, say it is not specified in the source. Write in the requested language. Return concise HTML with exactly five labeled lines: What, When, Who, How, Impact. Explain technical terms briefly. No sensationalism."},
-            {"role": "user", "content": f"Language: {language}\nPublisher: {story.source}\nHeadline: {story.title}\nPublished: {story.published}\nArticle snippet: {story.description}"},
-        ],
+async def write_briefing(client, story: Story, language: str) -> str:
+    response = await client.models.generate_content(
+        model=os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite"),
+        contents=(
+            f"Language: {language}\nPublisher: {story.source}\nHeadline: {story.title}\n"
+            f"Published: {story.published}\nArticle snippet: {story.description}"
+        ),
+        config=genai.types.GenerateContentConfig(
+            system_instruction=(
+                "You are James, a careful cybersecurity news journalist writing for a beginner. "
+                "Use only the supplied article metadata; never invent details. If a fact is unavailable, "
+                "say it is not specified in the source. Write in the requested language. Return concise "
+                "HTML with exactly five labeled lines: What, When, Who, How, Impact. Explain technical "
+                "terms briefly. No sensationalism."
+            ),
+            temperature=0.2,
+        ),
     )
-    return response.choices[0].message.content or ""
+    return response.text or ""
 
 
 def escaped(value: str) -> str:
@@ -149,7 +164,7 @@ def escaped(value: str) -> str:
 
 
 async def deliver(chat_id: int, context: ContextTypes.DEFAULT_TYPE, manual: bool = False) -> int:
-    client: AsyncOpenAI = context.application.bot_data["openai"]
+    client = context.application.bot_data["gemini"]
     prefs = get_chat(chat_id)
     all_stories = await fetch_stories()
     sent_by_chat = state.setdefault("sent", {})
@@ -243,18 +258,22 @@ async def daily_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def post_init(application: Application) -> None:
-    application.bot_data["openai"] = AsyncOpenAI(api_key=os.environ["OPENAI_API_KEY"])
+    application.bot_data["gemini"] = genai.Client(api_key=os.environ["GEMINI_API_KEY"]).aio
     tz = ZoneInfo(os.getenv("TIMEZONE", "America/Fortaleza"))
     hour = max(0, min(23, int(os.getenv("DAILY_BRIEFING_HOUR", "8"))))
     application.job_queue.run_daily(daily_job, time=datetime.now(tz).replace(hour=hour, minute=0, second=0, microsecond=0).timetz(), name="daily-briefing")
 
 
+async def post_shutdown(application: Application) -> None:
+    await application.bot_data["gemini"].aclose()
+
+
 def main() -> None:
     token = os.getenv("TELEGRAM_BOT_TOKEN")
-    if not token or not os.getenv("OPENAI_API_KEY"):
-        raise SystemExit("Set TELEGRAM_BOT_TOKEN and OPENAI_API_KEY (see .env.example).")
+    if not token or not os.getenv("GEMINI_API_KEY"):
+        raise SystemExit("Set TELEGRAM_BOT_TOKEN and GEMINI_API_KEY (see .env.example).")
     load_state()
-    app = Application.builder().token(token).post_init(post_init).build()
+    app = Application.builder().token(token).post_init(post_init).post_shutdown(post_shutdown).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("topics", topics))
     app.add_handler(CommandHandler("language", language))
