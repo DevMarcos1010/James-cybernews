@@ -9,26 +9,27 @@ import json
 import logging
 import os
 import re
-import time
-import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
-from dataclasses import asdict, dataclass
+from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from dotenv import load_dotenv
 from google import genai
 from google.genai import errors as genai_errors
-from dotenv import load_dotenv
 from telegram import Update
 from telegram.ext import Application, ApplicationHandlerStop, CommandHandler, ContextTypes, TypeHandler
+
 from access_control import is_authorized, parse_allowed_user_ids
-from schedule_config import parse_briefing_hours
-from state_data import normalize_state
-from telegram_messages import format_story_message
 from model_fallback import should_try_fallback
+from schedule_config import parse_briefing_hours
+from state_data import normalize_state, save_state_file
 from state_paths import get_state_path
+from telegram_messages import format_story_message
+from feed_sources import FEEDS, MAX_FEED_BYTES, is_configured_feed
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("james")
@@ -38,17 +39,6 @@ if not ENV_FILE.is_file():
     ENV_FILE = PROJECT_DIR / ".env"
 load_dotenv(ENV_FILE)
 
-FEEDS = [
-    ("CISA", "https://www.cisa.gov/news.xml"),
-    ("BleepingComputer", "https://www.bleepingcomputer.com/feed/"),
-    ("Krebs on Security", "https://krebsonsecurity.com/feed/"),
-    ("The Hacker News", "https://feeds.feedburner.com/TheHackersNews"),
-    ("SecurityWeek", "https://www.securityweek.com/feed/"),
-    ("CyberScoop", "https://cyberscoop.com/"),
-    ("The Record", "https://therecord.media/"),
-    ("Help Net Security", "https://www.helpnetsecurity.com/"),
-    ("Security Leaders", "https://securityleaders.com.br/"),
-]
 TOPICS = {
     "breaches": ["breach", "data leak", "leaked", "exposed", "compromis", "stolen data", "vazamento", "violação"],
     "ransomware": ["ransomware", "extortion", "ransom", "seized", "cryptolocker"],
@@ -56,7 +46,7 @@ TOPICS = {
     "policy": ["cisa", "government", "sanction", "law", "regulation", "fine", "legislation"],
     "research": ["research", "discovered", "proof-of-concept", "security flaw", "researchers"],
 }
-DEFAULT_PREFERENCES = {"topics": ["threats", "breaches"], "language": "Português", "frequency": "daily"}
+DEFAULT_PREFERENCES = {"topics": ["threats", "breaches"], "language": "Português"}
 
 
 @dataclass
@@ -86,13 +76,13 @@ def load_state() -> None:
 
 
 def save_state() -> None:
-    STATE_PATH.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    save_state_file(STATE_PATH, state)
 
 
 def get_chat(chat_id: int) -> dict:
     key = str(chat_id)
     if key not in state["chats"]:
-        state["chats"][key] = dict(DEFAULT_PREFERENCES)
+        state["chats"][key] = deepcopy(DEFAULT_PREFERENCES)
         save_state()
     return state["chats"][key]
 
@@ -102,11 +92,17 @@ def clean_text(value: str) -> str:
 
 
 def parse_feed(source: str, url: str) -> list[Story]:
+    if not is_configured_feed(source, url):
+        log.warning("Ignoring unconfigured or insecure feed source %s", source)
+        return []
     request = urllib.request.Request(url, headers={"User-Agent": "JamesCyberBriefing/1.0"})
     try:
         with urllib.request.urlopen(request, timeout=20) as response:
-            root = ET.fromstring(response.read())
-    except (OSError, ET.ParseError, urllib.error.URLError) as exc:
+            feed_data = response.read(MAX_FEED_BYTES + 1)
+        if len(feed_data) > MAX_FEED_BYTES:
+            raise ValueError(f"Feed exceeds {MAX_FEED_BYTES} bytes")
+        root = ET.fromstring(feed_data)
+    except (OSError, ET.ParseError, ValueError) as exc:
         log.warning("Feed %s unavailable: %s", source, exc)
         return []
     stories: list[Story] = []
@@ -156,26 +152,19 @@ async def write_briefing(client, story: Story, language: str) -> str:
         f"Published: {story.published}\nArticle snippet: {story.description}"
     )
     config = genai.types.GenerateContentConfig(
-        system_instruction=(
-        "You are James, a cybersecurity news editor."
-	"Read the supplied article and explain the news to someone who has basic computer knowledge but is not a cybersecurity professional."
-	"Write a short briefing that answers:"
-	"- What happened?"
-	"- Who or what is affected?"
-	"- Why does it matter?"
-	"RULES:"
-	"- Use only information provided in the source."
-	"- Never invent facts or make unsupported assumptions."
-	"- Explain technical terms in simple language."
-	"- Focus on the most important information."
-	"- Avoid unnecessary details, repetition and sensationalism."
-	"- If something is unknown, simply leave it out rather than guessing."
-	"- Write in {{language}}."
-	"- Maximum 90 words."
-	"OUTPUT:"
-	"[Brief explanation of what happened, when it happened and who is affected.]"
-	"**Why it matters:** [Practical security impact.]"
-	),
+        system_instruction="\n".join((
+            "You are James, a cybersecurity news editor. Explain the supplied cybersecurity news to a reader with basic computer knowledge who is not a cybersecurity professional.",
+            "Answer: What happened? Who or what is affected? Why does it matter?",
+            "Rules:",
+            "- Use only the supplied publisher, headline, date, and article excerpt; do not imply you read the full article.",
+            "- Never invent facts or make unsupported assumptions.",
+            "- Explain technical terms in simple language.",
+            "- Focus on the most important information; avoid repetition and sensationalism.",
+            "- Leave unknown details out rather than guessing.",
+            "- Write in the requested language.",
+            "- Maximum 90 words. Return plain text, with no HTML or Markdown.",
+            "Output two concise paragraphs: a brief explanation of what happened, when, and who is affected; then a line beginning 'Why it matters:' with the practical security impact.",
+        )),
         temperature=0.2,
         max_output_tokens=400,
     )
@@ -203,11 +192,13 @@ async def deliver(chat_id: int, context: ContextTypes.DEFAULT_TYPE, manual: bool
     client = context.application.bot_data["gemini"]
     prefs = get_chat(chat_id)
     all_stories = await fetch_stories()
-    sent_by_chat = state.setdefault("sent", {})
-    seen = set(sent_by_chat.get(str(chat_id), []))
+    sent_by_chat = state["sent"]
+    chat_key = str(chat_id)
+    sent_ids = sent_by_chat.get(chat_key, [])
+    seen = set(sent_ids)
     minimum = int(os.getenv("MIN_RELEVANCE_SCORE", "3"))
     limit = int(os.getenv("MAX_STORIES_PER_BRIEFING", "4"))
-    candidates = []
+    candidates_by_uid: dict[str, Story] = {}
     for story in all_stories:
         story.score = relevance(story, prefs.get("topics", []))
         try:
@@ -220,22 +211,26 @@ async def deliver(chat_id: int, context: ContextTypes.DEFAULT_TYPE, manual: bool
             # If a publisher omits a parseable date, relevance and deduplication still apply.
             pass
         if story.uid not in seen and story.score >= minimum:
-            candidates.append(story)
+            current = candidates_by_uid.get(story.uid)
+            if current is None or story.score > current.score:
+                candidates_by_uid[story.uid] = story
+    candidates = list(candidates_by_uid.values())
     candidates.sort(key=lambda s: (s.score, s.published), reverse=True)
     candidates = candidates[:limit]
     if not candidates:
         if manual:
             await context.bot.send_message(chat_id, "Não encontrei notícias recentes com pontuação alta para os seus temas. Vou continuar filtrando para evitar excesso de mensagens.")
         return 0
+    delivered_count = 0
     for story in candidates:
+        if story.uid in seen:
+            continue
         try:
             body = await write_briefing(client, story, prefs.get("language", "Português"))
             body = clean_text(body)
-            message = format_story_message(story.title, body, story.source, story.link)
+            language = prefs.get("language", "Português")
+            message = format_story_message(story.title, body, story.source, story.link, language)
             await context.bot.send_message(chat_id, message, disable_web_page_preview=True)
-            seen.add(story.uid)
-            sent_by_chat[str(chat_id)] = list(seen)[-500:]
-            save_state()
         except Exception:
             log.exception("Could not brief %s", story.link)
             fallback_note = (
@@ -244,20 +239,35 @@ async def deliver(chat_id: int, context: ContextTypes.DEFAULT_TYPE, manual: bool
                 else "I couldn't generate the summary right now. You can read the article at the link below."
             )
             try:
-                message = format_story_message(story.title, fallback_note, story.source, story.link)
+                message = format_story_message(story.title, fallback_note, story.source, story.link, prefs.get("language", "Português"))
                 await context.bot.send_message(chat_id, message, disable_web_page_preview=True)
+                delivered_count += 1
             except Exception:
                 log.exception("Could not send fallback article link for %s", story.link)
-    return len(candidates)
+            continue
+
+        seen.add(story.uid)
+        sent_ids.append(story.uid)
+        sent_by_chat[chat_key] = sent_ids[-500:]
+        delivered_count += 1
+        try:
+            save_state()
+        except OSError:
+            log.exception("Brief sent, but state could not be saved for chat %s", chat_id)
+    return delivered_count
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     get_chat(chat_id)
     await update.message.reply_text(
-        "Olá! Eu sou o James. Vou procurar notícias de cibersegurança e enviar no máximo quatro histórias relevantes por dia, em português.\n\n"
+        "Olá! Eu sou o James. Vou procurar notícias de cibersegurança e enviar até quatro histórias relevantes por envio, em português.\n\n"
         "Seus temas iniciais: ameaças e vazamentos.\n"
-        "Comandos: \n * /topics threats,breaches,ransomware,policy,research \n * /language Português ou English \n * /now ou /update para buscar agora \n * /settings"
+        "Comandos:\n"
+        "• /topics threats,breaches,ransomware,policy,research\n"
+        "• /language Português ou English\n"
+        "• /now ou /update para buscar agora\n"
+        "• /settings"
     )
 
 
@@ -291,7 +301,12 @@ async def language(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     prefs = get_chat(update.effective_chat.id)
-    await update.message.reply_text(f"Temas: {', '.join(prefs['topics'])}\nIdioma: {prefs['language']}\nFrequência: diária (até {os.getenv('MAX_STORIES_PER_BRIEFING', '4')} notícias)")
+    hours = os.getenv("DAILY_BRIEFING_HOURS", os.getenv("DAILY_BRIEFING_HOUR", "8"))
+    await update.message.reply_text(
+        f"Temas: {', '.join(prefs['topics'])}\nIdioma: {prefs['language']}\n"
+        f"Horários automáticos: {hours} ({os.getenv('TIMEZONE', 'America/Fortaleza')})\n"
+        f"Até {os.getenv('MAX_STORIES_PER_BRIEFING', '4')} notícias por envio"
+    )
 
 
 async def now(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -346,8 +361,7 @@ def main() -> None:
     app.add_handler(CommandHandler("topics", topics))
     app.add_handler(CommandHandler("language", language))
     app.add_handler(CommandHandler("settings", settings))
-    app.add_handler(CommandHandler("now", now))
-    app.add_handler(CommandHandler("update", now))
+    app.add_handler(CommandHandler(["now", "update"], now))
     app.run_polling()
 
 

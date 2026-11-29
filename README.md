@@ -1,6 +1,6 @@
 # James — Telegram cybersecurity briefings
 
-James watches a small set of public cybersecurity news feeds, scores stories against each subscriber's chosen topics, and sends a short Portuguese or English briefing. Each briefing covers **what, when, who, how, and impact**, with a link to the original article. It sends at most four matching stories per day and ignores stories older than 72 hours when a feed supplies a usable publication date.
+James watches a small set of public cybersecurity news feeds, scores stories against each subscriber's chosen topics, and sends a short Portuguese or English briefing explaining what happened, who or what is affected, and why it matters. Each story includes a link to its source. James sends up to four matching stories per delivery at each configured hour and ignores stories older than 72 hours when a feed supplies a usable publication date.
 
 ## Set up
 
@@ -33,7 +33,7 @@ pip install -r requirements-dev.txt
 bash scripts/security-checks.sh
 ```
 
-These checks look for common Telegram, Google, and OpenAI key formats in unignored repository files, run Bandit against the bot, and audit Python dependencies with `pip-audit`. The same checks run in GitHub Actions. They are useful safeguards, not a guarantee that the project has no security issues.
+These checks scan unignored repository files for common provider and cloud credentials, run Bandit and CodeQL static analysis, audit runtime and development dependencies with `pip-audit`, and verify GitHub Actions use immutable commit pins. Dependabot checks Python and GitHub Actions dependencies weekly. If an `infra/` directory is added, Checkov scans it for infrastructure misconfiguration. See [SECURITY.md](SECURITY.md) for coverage and the cloud-readiness boundary.
 
 ## Telegram commands
 
@@ -47,4 +47,4 @@ James starts with **threats and breaches**, sends a digest (up to four stories) 
 
 ## Notes
 
-The bot uses public RSS feeds; publishers may change or remove feed URLs. Story selection uses transparent keyword matching, so it may miss stories that use unexpected wording. The language model writes the brief from the headline, date, publisher, and feed excerpt; it does not fetch or independently verify the full article. James explicitly marks facts the source excerpt does not specify. The article link is included so you can read the original reporting.
+The bot uses public RSS feeds; publishers may change or remove feed URLs. Story selection uses transparent keyword matching, so it may miss stories that use unexpected wording. The language model writes the brief from the headline, date, publisher, and feed excerpt; it does not fetch or independently verify the full article. It leaves unspecified details out rather than guessing. The article link is included so you can read the original reporting.
