@@ -171,12 +171,10 @@ async def write_briefing(client, story: Story, language: str) -> str:
 	"- Avoid unnecessary details, repetition and sensationalism."
 	"- If something is unknown, simply leave it out rather than guessing."
 	"- Write in {{language}}."
-	"- Maximum 120 words."
+	"- Maximum 90 words."
 	"OUTPUT:"
-	"**[Short and informative headline]**"
-	"[Brief explanation of what happened and who is affected.]"
+	"[Brief explanation of what happened, when it happened and who is affected.]"
 	"**Why it matters:** [Practical security impact.]"
-	"**Source:** {{source_url}}"
 	),
         temperature=0.2,
         max_output_tokens=400,
