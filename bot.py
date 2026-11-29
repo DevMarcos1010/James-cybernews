@@ -44,6 +44,10 @@ FEEDS = [
     ("Krebs on Security", "https://krebsonsecurity.com/feed/"),
     ("The Hacker News", "https://feeds.feedburner.com/TheHackersNews"),
     ("SecurityWeek", "https://www.securityweek.com/feed/"),
+    ("CyberScoop", "https://cyberscoop.com/"),
+    ("The Record", "https://therecord.media/"),
+    ("Help Net Security", "https://www.helpnetsecurity.com/"),
+    ("Security Leaders", "https://securityleaders.com.br/"),
 ]
 TOPICS = {
     "breaches": ["breach", "data leak", "leaked", "exposed", "compromis", "stolen data", "vazamento", "violação"],
@@ -240,7 +244,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "Olá! Eu sou o James. Vou procurar notícias de cibersegurança e enviar no máximo quatro histórias relevantes por dia, em português.\n\n"
         "Seus temas iniciais: ameaças e vazamentos.\n"
-        "Comandos: \n\t/topics threats,breaches,ransomware,policy,research \n\t/language Português ou English \n\t/now ou /update para buscar agora \n\t/settings"
+        "Comandos: \n * /topics threats,breaches,ransomware,policy,research \n * /language Português ou English \n * /now ou /update para buscar agora \n * /settings"
     )
 
 
