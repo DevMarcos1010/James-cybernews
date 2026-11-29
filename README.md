@@ -15,8 +15,12 @@ James watches a small set of public cybersecurity news feeds, scores stories aga
    cp .env.example .env
    ```
 
-4. Put your Telegram token and Gemini key in `.env`. The default model is `gemini-3.1-flash-lite`; set `GEMINI_MODEL` if you want to use another available model. Set `TIMEZONE` and `DAILY_BRIEFING_HOUR` if you want a different delivery time.
+4. Put your Telegram token and Gemini key in `.env`. James uses `gemini-3.1-flash-lite` by default and falls back to `gemini-3.5-flash` for temporary API errors; set `GEMINI_MODEL` or `GEMINI_FALLBACK_MODEL` to choose other available models. Set `TIMEZONE` and `DAILY_BRIEFING_HOURS` to choose the local delivery timezone and hours; for example, `8,14,20` schedules briefings at 8 AM, 2 PM, and 8 PM.
 5. Start James with `python bot.py`, then open your bot in Telegram and send `/start`.
+
+James is private by default: add your numeric Telegram user ID to `TELEGRAM_ALLOWED_USER_IDS` in `gemini.env` (or `.env`). Find your ID using a trusted Telegram ID bot, then configure it before starting James. Separate multiple IDs with commas. James silently ignores everyone else and ignores all group chats. If the allowlist is missing or invalid, James refuses to start.
+
+Use `/now` or `/update` in your private chat with James to request a briefing immediately at any time. Both commands use the same recent-story filters and avoid sending stories already delivered to you.
 
 Keep `.env` and `gemini.env` private. `data/james_state.json` stores chat IDs, preferences, and deduplication data on the machine running the bot. Back it up if needed; do not publish it.
 
@@ -37,9 +41,9 @@ These checks look for common Telegram, Google, and OpenAI key formats in unignor
 - `/topics threats,breaches,ransomware,policy,research` — choose topics. Available topics are `threats`, `breaches`, `ransomware`, `policy`, and `research`.
 - `/language Português` or `/language English` — set briefing language.
 - `/settings` — show your current preferences.
-- `/now` — request a briefing immediately.
+- `/now` or `/update` — request a briefing immediately.
 
-James starts with **threats and breaches**, sends one daily digest (up to four stories), and writes in Portuguese. The source list and scoring rules are at the top of `bot.py` and can be adjusted as you learn what you want to follow.
+James starts with **threats and breaches**, sends a digest (up to four stories) at each configured daily hour, and writes in Portuguese. The source list and scoring rules are at the top of `bot.py` and can be adjusted as you learn what you want to follow.
 
 ## Notes
 

@@ -19,10 +19,15 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from google import genai
+from google.genai import errors as genai_errors
 from dotenv import load_dotenv
 from telegram import Update
-from telegram.constants import ParseMode
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.ext import Application, ApplicationHandlerStop, CommandHandler, ContextTypes, TypeHandler
+from access_control import is_authorized, parse_allowed_user_ids
+from schedule_config import parse_briefing_hours
+from state_data import normalize_state
+from telegram_messages import format_story_message
+from model_fallback import should_try_fallback
 from state_paths import get_state_path
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -63,16 +68,17 @@ class Story:
 
 STATE_DIR = Path(__file__).resolve().parent / "data"
 STATE_PATH = get_state_path(STATE_DIR, os.getenv("STATE_FILE", "james_state.json"))
-state: dict = {"chats": {}, "sent": []}
+state: dict = {"chats": {}, "sent": {}}
 
 
 def load_state() -> None:
     global state
     if STATE_PATH.exists():
         try:
-            state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+            state = normalize_state(json.loads(STATE_PATH.read_text(encoding="utf-8")))
         except (OSError, json.JSONDecodeError):
             log.exception("Could not read state file; starting with empty state")
+            state = {"chats": {}, "sent": {}}
 
 
 def save_state() -> None:
@@ -139,28 +145,41 @@ async def fetch_stories() -> list[Story]:
 
 
 async def write_briefing(client, story: Story, language: str) -> str:
-    response = await client.models.generate_content(
-        model=os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite"),
-        contents=(
-            f"Language: {language}\nPublisher: {story.source}\nHeadline: {story.title}\n"
-            f"Published: {story.published}\nArticle snippet: {story.description}"
-        ),
-        config=genai.types.GenerateContentConfig(
-            system_instruction=(
-                "You are James, a careful cybersecurity news journalist writing for a beginner. "
-                "Use only the supplied article metadata; never invent details. If a fact is unavailable, "
-                "say it is not specified in the source. Write in the requested language. Return concise "
-                "HTML with exactly five labeled lines: What, When, Who, How, Impact. Explain technical "
-                "terms briefly. No sensationalism."
-            ),
-            temperature=0.2,
-        ),
+    primary_model = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
+    fallback_model = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash")
+    contents = (
+        f"Language: {language}\nPublisher: {story.source}\nHeadline: {story.title}\n"
+        f"Published: {story.published}\nArticle snippet: {story.description}"
     )
-    return response.text or ""
+    config = genai.types.GenerateContentConfig(
+        system_instruction=(
+            "You are James, a careful cybersecurity news journalist writing for a beginner. "
+            "Use only the supplied article metadata; never invent details. If a fact is unavailable, "
+            "say it is not specified in the source. Write in the requested language. Return concise "
+            "plain text with exactly five labeled lines: What, When, Who, How, Impact. Explain technical "
+            "terms briefly. No HTML, Markdown, or sensationalism. Keep the briefing under 120 words."
+        ),
+        temperature=0.2,
+        max_output_tokens=400,
+    )
 
+    try:
+        response = await client.models.generate_content(model=primary_model, contents=contents, config=config)
+    except genai_errors.APIError as exc:
+        if not should_try_fallback(exc.code) or fallback_model == primary_model:
+            raise
+        log.warning("Gemini model %s returned API error %s; retrying with %s", primary_model, exc.code, fallback_model)
+    else:
+        if response.text:
+            return response.text
+        if fallback_model == primary_model:
+            raise RuntimeError(f"Gemini model {primary_model} returned an empty response")
+        log.warning("Gemini model %s returned an empty response; retrying with %s", primary_model, fallback_model)
 
-def escaped(value: str) -> str:
-    return html.escape(value, quote=False)
+    fallback_response = await client.models.generate_content(model=fallback_model, contents=contents, config=config)
+    if not fallback_response.text:
+        raise RuntimeError(f"Gemini fallback model {fallback_model} returned an empty response")
+    return fallback_response.text
 
 
 async def deliver(chat_id: int, context: ContextTypes.DEFAULT_TYPE, manual: bool = False) -> int:
@@ -194,13 +213,24 @@ async def deliver(chat_id: int, context: ContextTypes.DEFAULT_TYPE, manual: bool
     for story in candidates:
         try:
             body = await write_briefing(client, story, prefs.get("language", "Português"))
-            message = f"<b>{escaped(story.title)}</b>\n\n{body}\n\n<a href=\"{html.escape(story.link, quote=True)}\">Leia a matéria completa — {escaped(story.source)}</a>"
-            await context.bot.send_message(chat_id, message, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+            body = clean_text(body)
+            message = format_story_message(story.title, body, story.source, story.link)
+            await context.bot.send_message(chat_id, message, disable_web_page_preview=True)
             seen.add(story.uid)
             sent_by_chat[str(chat_id)] = list(seen)[-500:]
             save_state()
         except Exception:
             log.exception("Could not brief %s", story.link)
+            fallback_note = (
+                "Não consegui gerar o resumo agora. Você pode abrir a matéria pelo link abaixo."
+                if prefs.get("language", "Português").lower().startswith("port")
+                else "I couldn't generate the summary right now. You can read the article at the link below."
+            )
+            try:
+                message = format_story_message(story.title, fallback_note, story.source, story.link)
+                await context.bot.send_message(chat_id, message, disable_web_page_preview=True)
+            except Exception:
+                log.exception("Could not send fallback article link for %s", story.link)
     return len(candidates)
 
 
@@ -210,7 +240,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "Olá! Eu sou o James. Vou procurar notícias de cibersegurança e enviar no máximo quatro histórias relevantes por dia, em português.\n\n"
         "Seus temas iniciais: ameaças e vazamentos.\n"
-        "Comandos: /topics threats,breaches,ransomware,policy,research | /language Português ou English | /now para buscar agora | /settings"
+        "Comandos: \n\t/topics threats,breaches,ransomware,policy,research \n\t/language Português ou English \n\t/now ou /update para buscar agora \n\t/settings"
     )
 
 
@@ -252,16 +282,31 @@ async def now(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await deliver(update.effective_chat.id, context, manual=True)
 
 
+async def authorize_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    chat = update.effective_chat
+    allowed_ids = context.application.bot_data["allowed_user_ids"]
+    if not is_authorized(user.id if user else None, chat.type if chat else None, allowed_ids):
+        # Stop before command handlers; unauthorized users receive no response.
+        raise ApplicationHandlerStop
+
+
 async def daily_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     for chat_id in list(state.get("chats", {})):
         await deliver(int(chat_id), context)
 
 
 async def post_init(application: Application) -> None:
-    application.bot_data["gemini"] = genai.Client(api_key=os.environ["GEMINI_API_KEY"]).aio
     tz = ZoneInfo(os.getenv("TIMEZONE", "America/Fortaleza"))
-    hour = max(0, min(23, int(os.getenv("DAILY_BRIEFING_HOUR", "8"))))
-    application.job_queue.run_daily(daily_job, time=datetime.now(tz).replace(hour=hour, minute=0, second=0, microsecond=0).timetz(), name="daily-briefing")
+    hours_value = os.getenv("DAILY_BRIEFING_HOURS", os.getenv("DAILY_BRIEFING_HOUR", "8"))
+    try:
+        hours = parse_briefing_hours(hours_value)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
+    application.bot_data["gemini"] = genai.Client(api_key=os.environ["GEMINI_API_KEY"]).aio
+    for hour in hours:
+        delivery_time = datetime.now(tz).replace(hour=hour, minute=0, second=0, microsecond=0).timetz()
+        application.job_queue.run_daily(daily_job, time=delivery_time, name=f"daily-briefing-{hour}")
 
 
 async def post_shutdown(application: Application) -> None:
@@ -272,13 +317,20 @@ def main() -> None:
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     if not token or not os.getenv("GEMINI_API_KEY"):
         raise SystemExit("Set TELEGRAM_BOT_TOKEN and GEMINI_API_KEY (see .env.example).")
+    try:
+        allowed_user_ids = parse_allowed_user_ids(os.getenv("TELEGRAM_ALLOWED_USER_IDS"))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     load_state()
     app = Application.builder().token(token).post_init(post_init).post_shutdown(post_shutdown).build()
+    app.bot_data["allowed_user_ids"] = allowed_user_ids
+    app.add_handler(TypeHandler(Update, authorize_update), group=-1)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("topics", topics))
     app.add_handler(CommandHandler("language", language))
     app.add_handler(CommandHandler("settings", settings))
     app.add_handler(CommandHandler("now", now))
+    app.add_handler(CommandHandler("update", now))
     app.run_polling()
 
 
