@@ -33,7 +33,7 @@ pip install -r requirements-dev.txt
 bash scripts/security-checks.sh
 ```
 
-These checks scan unignored repository files for common provider and cloud credentials, run Bandit and CodeQL static analysis, audit runtime and development dependencies with `pip-audit`, and verify GitHub Actions use immutable commit pins. Dependabot checks Python and GitHub Actions dependencies weekly. If an `infra/` directory is added, Checkov scans it for infrastructure misconfiguration. See [SECURITY.md](SECURITY.md) for coverage and the cloud-readiness boundary.
+These checks scan unignored repository files for common provider and cloud credentials, run Bandit and CodeQL static analysis, audit runtime and development dependencies with `pip-audit`, and verify GitHub Actions use immutable commit pins. Dependabot checks Python and GitHub Actions dependencies weekly. If an `infra/` directory is added, Trivy scans its IaC files for configuration issues; install it locally with `bash scripts/install-trivy.sh` before running the checks. See [SECURITY.md](SECURITY.md) for coverage and the cloud-readiness boundary.
 
 ## Telegram commands
 

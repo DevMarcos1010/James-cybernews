@@ -4,19 +4,21 @@ from __future__ import annotations
 
 import asyncio
 from email.utils import parsedate_to_datetime
+import http.client
 import html
 import json
 import logging
 import os
 import re
-import urllib.request
-import xml.etree.ElementTree as ET
+from urllib.parse import urlsplit
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from defusedxml import ElementTree as ET
+from defusedxml.common import DefusedXmlException
 from dotenv import load_dotenv
 from google import genai
 from google.genai import errors as genai_errors
@@ -95,16 +97,25 @@ def parse_feed(source: str, url: str) -> list[Story]:
     if not is_configured_feed(source, url):
         log.warning("Ignoring unconfigured or insecure feed source %s", source)
         return []
-    request = urllib.request.Request(url, headers={"User-Agent": "JamesCyberBriefing/1.0"})
+    parsed_url = urlsplit(url)
+    connection = http.client.HTTPSConnection(parsed_url.hostname, parsed_url.port or 443, timeout=20)
     try:
-        with urllib.request.urlopen(request, timeout=20) as response:
-            feed_data = response.read(MAX_FEED_BYTES + 1)
+        path = parsed_url.path or "/"
+        if parsed_url.query:
+            path = f"{path}?{parsed_url.query}"
+        connection.request("GET", path, headers={"User-Agent": "JamesCyberBriefing/1.0"})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise OSError(f"Feed returned HTTP {response.status}")
+        feed_data = response.read(MAX_FEED_BYTES + 1)
         if len(feed_data) > MAX_FEED_BYTES:
             raise ValueError(f"Feed exceeds {MAX_FEED_BYTES} bytes")
         root = ET.fromstring(feed_data)
-    except (OSError, ET.ParseError, ValueError) as exc:
+    except (OSError, ET.ParseError, DefusedXmlException, ValueError) as exc:
         log.warning("Feed %s unavailable: %s", source, exc)
         return []
+    finally:
+        connection.close()
     stories: list[Story] = []
     for item in root.findall(".//item"):
         title = clean_text(item.findtext("title", ""))

@@ -11,7 +11,7 @@ The repository runs the following checks on pushes and pull requests. CodeQL als
 | Dependencies and supply chain | `pip-audit` checks runtime and development dependency trees. Dependabot opens weekly update pull requests for Python packages and GitHub Actions. Actions in workflows are pinned to full commit SHAs and checked by a regression test. |
 | Access control and input boundaries | Unit tests cover the Telegram user allowlist, private-chat restriction, state-file path containment, HTTPS-only fixed feed allowlist, plain-text Telegram output, and feed response size limit. |
 | State integrity and failure handling | Tests cover legacy state normalization, atomic state-file writes with private permissions, and Gemini fallback status handling. |
-| Cloud infrastructure as code | Checkov runs against unignored IaC files under `infra/` when that directory exists. The scan does not traverse ignored paths. No cloud IaC or deployment configuration is present yet. |
+| Cloud infrastructure as code | Trivy scans explicitly selected, unignored IaC files under `infra/` when present. The scanner is installed from its versioned upstream release with checksum verification. No cloud IaC or deployment configuration is present yet. |
 
 These checks cover relevant parts of the [OWASP Top 10:2025](https://top10.owasp.org/), including access control, security misconfiguration, software supply-chain failures, injection boundaries, insecure design, authentication, data integrity, and exceptional conditions. This is targeted coverage for a private Telegram bot, not a certification or complete test of every OWASP category. The bot does not implement its own cryptography or a cloud web server.
 

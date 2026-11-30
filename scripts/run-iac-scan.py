@@ -1,16 +1,17 @@
-"""Run Checkov only on unignored, tracked or ordinary untracked IaC files."""
+"""Run Trivy on explicitly selected, unignored IaC files under infra/."""
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-IAC_SUFFIXES = {".tf", ".json", ".yaml", ".yml", ".template", ".bicep", ".arm"}
+IAC_SUFFIXES = {".tf", ".tfvars", ".json", ".yaml", ".yml", ".template"}
 
 if not (ROOT / "infra").is_dir():
-    print("Skipping Checkov: no infra/ directory exists yet.")
+    print("Skipping Trivy: no infra/ directory exists yet.")
     raise SystemExit(0)
 
 listed = subprocess.run(
@@ -34,19 +35,29 @@ for item in listed.split(b"\0"):
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     ).returncode == 0
-    if ignored:
+    if ignored or path.is_symlink():
         continue
-    if path.is_symlink():
-        continue
-    is_iac = path.suffix.lower() in IAC_SUFFIXES or path.name.lower().startswith("dockerfile")
-    if is_iac and path.is_file():
+    if path.is_file() and (path.suffix.lower() in IAC_SUFFIXES or path.name.lower().startswith("dockerfile")):
         iac_files.append(relative_path)
 
 if not iac_files:
-    print("Skipping Checkov: infra/ contains no unignored IaC files.")
+    print("Skipping Trivy: infra/ contains no unignored IaC files.")
     raise SystemExit(0)
 
-command = ["checkov", "--quiet"]
+if shutil.which("trivy") is None:
+    print("Trivy is required to scan infra/ files. Install it with scripts/install-trivy.sh.", file=sys.stderr)
+    raise SystemExit(2)
+
+failed = False
 for iac_file in iac_files:
-    command.extend(("--file", iac_file))
-raise SystemExit(subprocess.run(command, cwd=ROOT, check=False).returncode)
+    result = subprocess.run(
+        [
+            "trivy", "config", "--config=", "--ignorefile=", "--exit-code", "1",
+            "--severity", "UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL", iac_file,
+        ],
+        cwd=ROOT,
+        check=False,
+    )
+    failed |= result.returncode != 0
+
+raise SystemExit(1 if failed else 0)
